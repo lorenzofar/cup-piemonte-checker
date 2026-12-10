@@ -57,26 +57,51 @@ def load_config() -> dict:
     return config
 
 
-def telegram_notify(config: dict, text: str, photo_path: Path | None = None) -> None:
+class TelegramError(Exception):
+    """Invio Telegram non riuscito (rete, token errato, chat ID errato...)."""
+
+
+def telegram_send(config: dict, text: str, photo_path: Path | None = None) -> None:
+    """Invia il messaggio e solleva TelegramError se Telegram non lo accetta davvero
+    (status HTTP diverso da 200 o campo "ok" falso, es. "chat not found")."""
     token = config["telegram_bot_token"]
     chat_id = config["telegram_chat_id"]
     try:
         if photo_path and photo_path.exists():
             with open(photo_path, "rb") as f:
-                requests.post(
+                r = requests.post(
                     f"https://api.telegram.org/bot{token}/sendPhoto",
                     data={"chat_id": chat_id, "caption": text},
                     files={"photo": f},
                     timeout=30,
                 )
         else:
-            requests.post(
+            r = requests.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
                 data={"chat_id": chat_id, "text": text},
                 timeout=30,
             )
     except requests.RequestException as e:
+        # il messaggio d'errore di requests contiene l'URL, e quindi il token: va oscurato
+        raise TelegramError(str(e).replace(token, "***TOKEN***") if token else str(e)) from None
+
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if r.status_code != 200 or not data.get("ok"):
+        description = data.get("description") or f"HTTP {r.status_code}"
+        raise TelegramError(description)
+
+
+def telegram_notify(config: dict, text: str, photo_path: Path | None = None) -> bool:
+    """Come telegram_send, ma non solleva: registra l'errore nel log e ritorna False."""
+    try:
+        telegram_send(config, text, photo_path)
+        return True
+    except TelegramError as e:
         log(f"Invio notifica Telegram fallito: {e}")
+        return False
 
 
 def new_stealthy_context(browser):
@@ -342,6 +367,7 @@ def _screenshot(page, label: str) -> Path:
 
 def run_loop(config: dict, once: bool) -> None:
     consecutive_errors = 0
+    slot_notified = False  # True dopo l'avviso per uno slot: non si ripete finche' non torna NONE
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=config["headless"])
         context = new_stealthy_context(browser)
@@ -353,7 +379,14 @@ def run_loop(config: dict, once: bool) -> None:
                     log(f"{status}: {message}")
 
                     if status == "AVAILABLE":
-                        telegram_notify(config, f"CUP Piemonte: {message}\nVai a prenotare subito su https://cup.isan.csi.it/", shot)
+                        consecutive_errors = 0
+                        if slot_notified:
+                            log("Disponibilita' ancora presente: gia' notificata, nessun nuovo avviso.")
+                        else:
+                            # se l'invio fallisce si riprova al giro successivo
+                            slot_notified = telegram_notify(
+                                config, f"CUP Piemonte: {message}\nVai a prenotare subito su https://cup.isan.csi.it/", shot
+                            )
                     elif status == "RICETTA_ERROR":
                         telegram_notify(config, f"CUP Piemonte - errore ricetta: {message}\nControllo interrotto, verifica codice fiscale/NRE in config.json.")
                         log("Ricetta non valida: interrompo il loop.")
@@ -362,8 +395,9 @@ def run_loop(config: dict, once: bool) -> None:
                         consecutive_errors += 1
                         if consecutive_errors in (1, 6, 20):
                             telegram_notify(config, f"CUP Piemonte - attenzione: {message}")
-                    else:
+                    else:  # NONE: lo slot (se c'era) non c'e' piu', il prossimo va notificato
                         consecutive_errors = 0
+                        slot_notified = False
                 except PlaywrightTimeoutError as e:
                     consecutive_errors += 1
                     log(f"Timeout durante il controllo: {e}")
@@ -391,7 +425,10 @@ def main() -> None:
     config = load_config()
 
     if args.test_telegram:
-        telegram_notify(config, "Test: il bot CUP Piemonte e' configurato correttamente.")
+        try:
+            telegram_send(config, "Test: il bot CUP Piemonte e' configurato correttamente.")
+        except TelegramError as e:
+            sys.exit(f"Invio del messaggio di prova fallito: {e}")
         print("Messaggio di prova inviato (controlla Telegram).")
         return
 

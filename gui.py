@@ -10,8 +10,8 @@ Uso:
 import json
 import queue
 import random
+import sys
 import threading
-import time
 from datetime import datetime
 
 import tkinter as tk
@@ -25,11 +25,15 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 import checker
 
 CONFIG_PATH = checker.CONFIG_PATH
+IS_MAC = sys.platform == "darwin"
 
 ui_queue: queue.Queue = queue.Queue()
-stop_event = threading.Event()
-running = False
-worker_thread = None
+# Ogni avvio ha il SUO evento di stop: riusare un unico evento globale faceva si' che
+# "Avvia" subito dopo "Ferma" (clear()) ri-sbloccasse il worker precedente ancora vivo.
+current_stop: threading.Event | None = None
+running = False   # l'utente vuole il controllo attivo
+stopping = False  # stop richiesto, il worker sta finendo il controllo in corso
+worker_thread: threading.Thread | None = None
 
 
 def load_saved_config() -> dict:
@@ -42,13 +46,17 @@ def load_saved_config() -> dict:
 
 
 def save_config(cfg: dict) -> None:
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    merged = load_saved_config()
+    # Evita di sovrascrivere completamente il file, nel caso altre modalità abbiano aggiunto campi
+    merged.update(cfg)
+    CONFIG_PATH.write_text(json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 # ---------------------------------------------------------------- worker ----
 
-def worker_loop(config: dict, debug_visible: bool = False) -> None:
+def worker_loop(config: dict, stop_event: threading.Event, debug_visible: bool = False) -> None:
     ui_queue.put(("status", "Avvio browser..."))
+    slot_notified = False  # True dopo l'avviso per uno slot: non si ripete finche' non torna NONE
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=not debug_visible, slow_mo=350 if debug_visible else 0)
@@ -62,37 +70,42 @@ def worker_loop(config: dict, debug_visible: bool = False) -> None:
                         ui_queue.put(("log", f"[{ts}] {status}: {message}"))
 
                         if status == "AVAILABLE":
-                            checker.telegram_notify(
-                                config,
-                                f"CUP Piemonte: {message}\nVai a prenotare su https://cup.isan.csi.it/",
-                                shot,
-                            )
-                            ui_queue.put(("status", f"Disponibilita' trovata alle {ts}! Notifica inviata su Telegram."))
+                            if slot_notified:
+                                ui_queue.put(("status", f"Ultimo controllo {ts}: disponibilita' ancora presente (gia' notificata)."))
+                            else:
+                                # se l'invio fallisce si riprova al giro successivo
+                                slot_notified = checker.telegram_notify(
+                                    config,
+                                    f"CUP Piemonte: {message}\nVai a prenotare su https://cup.isan.csi.it/",
+                                    shot,
+                                )
+                                if slot_notified:
+                                    ui_queue.put(("status", f"Disponibilita' trovata alle {ts}! Notifica inviata su Telegram."))
+                                else:
+                                    ui_queue.put(("status", f"Disponibilita' trovata alle {ts}, ma l'invio su Telegram e' fallito (vedi checker.log)."))
                         elif status == "RICETTA_ERROR":
                             checker.telegram_notify(config, f"CUP Piemonte - errore ricetta: {message}")
                             ui_queue.put(("status", "Ricetta non valida: controllo fermato. Correggi i dati e riavvia."))
-                            ui_queue.put(("stopped", None))
+                            ui_queue.put(("stopped", stop_event))
                             return
                         elif status == "UNKNOWN":
                             ui_queue.put(("status", f"Pagina inattesa alle {ts} (vedi log/screenshots)."))
-                        else:
+                        else:  # NONE: lo slot (se c'era) non c'e' piu', il prossimo va notificato
+                            slot_notified = False
                             ui_queue.put(("status", f"Ultimo controllo {ts}: nessuna disponibilita'."))
                     except PlaywrightTimeoutError as e:
                         ui_queue.put(("log", f"[{ts}] Timeout: {e}"))
                         ui_queue.put(("status", "Il sito non risponde, riprovo al prossimo giro."))
 
                     total_wait = config["interval_minutes"] * 60 * random.uniform(0.9, 1.1)
-                    waited = 0.0
-                    while waited < total_wait and not stop_event.is_set():
-                        time.sleep(1)
-                        waited += 1
+                    stop_event.wait(total_wait)  # si sveglia subito se arriva lo stop
             finally:
                 context.close()
                 browser.close()
     except Exception as e:  # difesa: un crash del thread non deve uccidere la GUI
         ui_queue.put(("log", f"Errore imprevisto: {e}"))
         ui_queue.put(("status", "Errore imprevisto: controllo fermato."))
-    ui_queue.put(("stopped", None))
+    ui_queue.put(("stopped", stop_event))
 
 
 # -------------------------------------------------------------------- gui ----
@@ -185,7 +198,11 @@ def on_test_telegram() -> None:
     if not cfg["telegram_bot_token"] or not cfg["telegram_chat_id"]:
         messagebox.showinfo("Test", "Compila prima Bot Token e Chat ID.")
         return
-    checker.telegram_notify(cfg, "Test: il bot CUP Piemonte e' configurato correttamente.")
+    try:
+        checker.telegram_send(cfg, "Test: il bot CUP Piemonte e' configurato correttamente.")
+    except checker.TelegramError as e:
+        messagebox.showerror("Test", f"Invio fallito: {e}")
+        return
     messagebox.showinfo("Test", "Messaggio inviato: controlla Telegram.")
 
 
@@ -263,32 +280,55 @@ def gather_config():
 
 
 def start_checking() -> None:
-    global worker_thread, running
+    global worker_thread, running, current_stop
+    if worker_thread is not None and worker_thread.is_alive():
+        # non dovrebbe succedere (il pulsante e' disabilitato durante l'arresto), ma
+        # due worker insieme vorrebbero dire due browser e notifiche doppie
+        status_var.set("Attendi: il controllo precedente si sta ancora fermando.")
+        return
     cfg = gather_config()
     if cfg is None:
         return
     save_config(cfg)
-    stop_event.clear()
+    current_stop = threading.Event()
     running = True
-    toggle_btn.config(text="Ferma ricerca")
+    toggle_btn.config(text="Ferma ricerca", state="normal")
     status_var.set("In esecuzione...")
     append_log("Avviato.")
-    worker_thread = threading.Thread(target=worker_loop, args=(cfg, debug_var.get()), daemon=True)
+    worker_thread = threading.Thread(target=worker_loop, args=(cfg, current_stop, debug_var.get()), daemon=True)
     worker_thread.start()
     update_tray_menu()
 
 
 def stop_checking() -> None:
-    global running
-    stop_event.set()
+    """Chiede lo stop e aspetta il messaggio "stopped" del worker prima di permettere un
+    nuovo avvio: il controllo in corso puo' durare ancora un minuto o piu'."""
+    global running, stopping
+    if current_stop is not None:
+        current_stop.set()
     running = False
-    toggle_btn.config(text="Avvia ricerca")
-    status_var.set("Fermo.")
-    append_log("Fermato dall'utente.")
+    stopping = True
+    toggle_btn.config(text="Arresto in corso...", state="disabled")
+    status_var.set("Arresto in corso: attendo la fine del controllo attuale...")
+    update_tray_menu()
+
+
+def on_worker_stopped(stop_event: threading.Event) -> None:
+    global running, stopping
+    if stop_event is not current_stop:
+        return  # messaggio di un worker precedente: lo stato attuale non va toccato
+    if stopping:
+        status_var.set("Fermo.")
+        append_log("Fermato dall'utente.")
+    running = False
+    stopping = False
+    toggle_btn.config(text="Avvia ricerca", state="normal")
     update_tray_menu()
 
 
 def on_toggle() -> None:
+    if stopping:
+        return
     if running:
         stop_checking()
     else:
@@ -319,6 +359,8 @@ def make_tray_image() -> Image.Image:
 
 
 def tray_toggle_text(_item) -> str:
+    if stopping:
+        return "Arresto in corso..."
     return "Ferma ricerca" if running else "Avvia ricerca"
 
 
@@ -328,7 +370,7 @@ tray_icon = pystray.Icon(
     "CUP Piemonte Checker",
     menu=pystray.Menu(
         pystray.MenuItem("Apri finestra", lambda: ui_queue.put(("open", None)), default=True),
-        pystray.MenuItem(tray_toggle_text, lambda: ui_queue.put(("toggle", None))),
+        pystray.MenuItem(tray_toggle_text, lambda: ui_queue.put(("toggle", None)), enabled=lambda _item: not stopping),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Esci", lambda: ui_queue.put(("quit", None))),
     ),
@@ -349,16 +391,20 @@ root.protocol("WM_DELETE_WINDOW", hide_window)
 
 def shutdown() -> None:
     save_current_fields()
-    stop_event.set()
+    if current_stop is not None:
+        current_stop.set()
     try:
-        tray_icon.stop()
+        if IS_MAC:
+            # In modalità detached l'icona vive nel loop di Tk: basta toglierla dalla barra.
+            tray_icon.visible = False
+        else:
+            tray_icon.stop()
     except Exception:
         pass
     root.after(100, root.destroy)
 
 
 def poll_queue() -> None:
-    global running
     try:
         while True:
             kind, payload = ui_queue.get_nowait()
@@ -367,9 +413,7 @@ def poll_queue() -> None:
             elif kind == "status":
                 status_var.set(payload)
             elif kind == "stopped":
-                running = False
-                toggle_btn.config(text="Avvia ricerca")
-                update_tray_menu()
+                on_worker_stopped(payload)
             elif kind == "open":
                 root.deiconify()
                 root.lift()
@@ -388,6 +432,17 @@ def poll_queue() -> None:
 
 
 root.after(150, poll_queue)
-threading.Thread(target=tray_icon.run, daemon=True).start()
+
+if IS_MAC:
+    # Su macOS l'icona nella barra dei menu va creata sul thread principale:
+    # avviarla in un thread separato fa abortire il processo ("trace trap").
+    # run_detached() la aggancia al loop Cocoa che Tk sta già eseguendo.
+    tray_icon.run_detached()
+    # Click sull'icona nel Dock con la finestra nascosta: riaprila.
+    root.createcommand("::tk::mac::ReopenApplication", lambda: ui_queue.put(("open", None)))
+    # Cmd+Q / "Esci" dal menu dell'app: chiudi in modo pulito.
+    root.createcommand("::tk::mac::Quit", shutdown)
+else:
+    threading.Thread(target=tray_icon.run, daemon=True).start()
 
 root.mainloop()
